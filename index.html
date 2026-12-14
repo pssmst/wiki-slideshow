@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0">
+		<title>Wikipedia Postcard Slideshow</title>
+		<style>
+			:root {
+				--background-color-neutral-subtle: #f8f9fa;
+				--border-color-subtle: #c8ccd1;
+				--color-base: #202122;
+				--color-progressive: #36c;
+				--color-progressive-hover: #3056a9;
+			}
+			*,
+			*::before,
+			*::after {
+				box-sizing: border-box;
+			}
+			body {
+				font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Lato, Helvetica, Arial, sans-serif;
+				margin: 0;
+				min-height: 100vh;
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				justify-content: center;
+				gap: 12px;
+				padding: 16px;
+				color: var(--color-base);
+				background: #ffffff;
+			}
+			.viewer {
+				width: 100%;
+				max-width: 620px;
+				display: flex;
+				justify-content: center;
+			}
+			.slide {
+				opacity: 0;
+				transition: opacity 0.4s ease-in-out;
+				border: 1px solid var(--border-color-subtle);
+			}
+			.slide.visible {
+				opacity: 1;
+			}
+			figure.wiki-thumb {
+				display: table;
+				table-layout: fixed;
+				margin: 0;
+				background-color: var(--background-color-neutral-subtle);
+				color: var(--color-base);
+				max-width: 100%;
+			}
+			.wiki-thumb-inner {
+				padding: 3px;
+			}
+			.wiki-thumb-link {
+				display: block;
+				line-height: 0;
+				text-decoration: none;
+			}
+			.wiki-thumb-link img {
+				display: block;
+				max-width: 100%;
+				width: auto;
+				height: auto;
+				max-height: 440px;
+				border: 1px solid var(--border-color-subtle);
+			}
+			figcaption.wiki-caption {
+				display: table-caption;
+				caption-side: bottom;
+				padding: 6px 8px 8px;
+				font-size: 0.875rem;
+				line-height: 1.4;
+				color: var(--color-base);
+				text-align: left;
+				background-color: var(--background-color-neutral-subtle);
+				word-wrap: break-word;
+				overflow-wrap: anywhere;
+			}
+			.wiki-caption-row {
+				display: flex;
+				align-items: flex-start;
+				justify-content: space-between;
+			}
+			.wiki-caption-text {
+				flex: 1 1 auto;
+			}
+			.wiki-caption-text a {
+				color: var(--color-progressive);
+				text-decoration: none;
+			}
+			.wiki-caption-text a:hover {
+				color: var(--color-progressive-hover);
+				text-decoration: underline;
+			}
+			.wiki-magnify {
+				flex: 0 0 auto;
+				display: inline-flex;
+				align-items: center;
+				justify-content: center;
+				width: 15px;
+				height: 11px;
+				margin-bottom: 2px;
+				color: var(--color-base);
+				text-decoration: none;
+				position: relative;
+			}
+			.wiki-magnify:hover {
+				color: var(--color-base);
+			}
+			.wiki-magnify::before {
+				content: '';
+				position: absolute;
+				right: 0;
+				top: 0;
+				width: 9px;
+				height: 7px;
+				border: 1px solid currentColor;
+				background: #ffffff;
+			}
+			.wiki-magnify::after {
+				content: '';
+				position: absolute;
+				left: 0;
+				bottom: 0;
+				width: 9px;
+				height: 7px;
+				border: 1px solid currentColor;
+				background: var(--background-color-neutral-subtle);
+			}
+			.controls {
+				display: flex;
+				align-items: center;
+				gap: 10px;
+				font-size: 0.8125rem;
+				color: var(--color-base);
+				background: var(--background-color-neutral-subtle);
+				border: 1px solid var(--border-color-subtle);
+				padding: 6px 10px;
+			}
+			.controls label {
+				display: inline-flex;
+				align-items: center;
+				gap: 8px;
+				cursor: pointer;
+			}
+			.controls input[type='range'] {
+				width: 130px;
+				accent-color: var(--color-progressive);
+			}
+			.controls button {
+				border: 1px solid var(--border-color-subtle);
+				background: #ffffff;
+				color: var(--color-base);
+				padding: 2px 8px;
+				font-size: 0.75rem;
+				cursor: pointer;
+			}
+			.controls button:hover {
+				border-color: var(--color-progressive);
+			}
+		</style>
+	</head>
+	<body>
+		<div class="viewer">
+			<div id="slide" class="slide">
+				<figure class="wiki-thumb" typeof="mw:File/Thumb">
+					<div class="wiki-thumb-inner">
+						<a id="slideImageLink" class="wiki-thumb-link" target="_blank" rel="noopener">
+							<img id="slideImg" alt="">
+						</a>
+					</div>
+					<figcaption class="wiki-caption">
+						<div class="wiki-caption-row">
+							<span id="slideCaption" class="wiki-caption-text">Fetching initial batch from Wikipedia...</span>
+							<a
+								id="slideMagnify"
+								class="wiki-magnify"
+								target="_blank"
+								rel="noopener"
+								title="Open article"
+								aria-label="Open original article"
+							></a>
+						</div>
+					</figcaption>
+				</figure>
+			</div>
+		</div>
+		<div class="controls" aria-label="Slideshow controls">
+			<button id="togglePauseBtn" type="button">Pause</button>
+			<label for="speedRange">
+				Speed
+				<input id="speedRange" type="range" min="3" max="15" step="0.5" value="5.5">
+				<span id="speedValue">5.5s</span>
+			</label>
+		</div>
+		<script>
+			const slideEl = document.getElementById('slide');
+			const slideImageLink = document.getElementById('slideImageLink');
+			const slideImg = document.getElementById('slideImg');
+			const slideCaption = document.getElementById('slideCaption');
+			const slideMagnify = document.getElementById('slideMagnify');
+			const togglePauseBtn = document.getElementById('togglePauseBtn');
+			const speedRange = document.getElementById('speedRange');
+			const speedValue = document.getElementById('speedValue');
+
+			const EXCLUDED_TRANSCLUSIONS = [
+				'Module:Infobox',
+				'Template:Infobox',
+				'Template:Taxobox',
+				'Template:Automatic taxobox',
+				'Template:Speciesbox',
+				'Template:Subspeciesbox',
+				'Template:Infraspeciesbox',
+				'Template:Chembox',
+				'Template:Drugbox',
+				'Template:Mycomorphbox'
+			].join('|');
+			const API_ENDPOINT = atob('aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3cvYXBpLnBocA==');
+			const WIKIDATA_API = 'https://www.wikidata.org/w/api.php';
+			const ARTICLE_BASE = atob('aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnLz9jdXJpZD0=');
+			const WIKI_BASE = 'https://en.wikipedia.org';
+			const REST_HTML_BASE = 'https://en.wikipedia.org/api/rest_v1/page/html/';
+			const FILE_BASE = 'https://en.wikipedia.org/wiki/File:';
+
+			const params = new URLSearchParams({
+				action: 'query',
+				format: 'json',
+				formatversion: '2',
+				origin: '*',
+				generator: 'random',
+				grnnamespace: '0',
+				grnlimit: '50',
+				prop: 'pageimages|templates|pageprops',
+				piprop: 'thumbnail|name',
+				ppprop: 'wikibase_item',
+				pithumbsize: '600',
+				tltemplates: EXCLUDED_TRANSCLUSIONS,
+				tllimit: 'max'
+			});
+
+			const MIN_SLIDE_DURATION_MS = 3000;
+			const DEFAULT_SLIDE_DURATION_MS = 5500;
+			const FADE_DURATION_MS = 400;
+			const MIN_LANDSCAPE_RATIO = 1.1;
+			const CAPTION_CONCURRENCY = 2;
+			const CAPTION_DELAY_MS = 250;
+			const MAX_CAPTIONS_PER_BATCH = 12;
+			const MIN_REFILL_INTERVAL_MS = 12000;
+			const TARGET_QUEUE_BUFFER = 6;
+			const PORTRAIT_HINT_RE = /\b(portrait|self-portrait|bust|headshot|mugshot|carte de visite)\b/i;
+			const ALLOWED_INLINE_TAGS = new Set(['A', 'B', 'STRONG', 'I', 'EM', 'SPAN', 'SUB', 'SUP', 'CODE']);
+
+			const preferredQueue = [];
+			const fallbackQueue = [];
+			const seenPageIds = new Set();
+			const humanCache = new Map();
+
+			let slideDurationMs = DEFAULT_SLIDE_DURATION_MS;
+			let isPaused = false;
+			let isFetching = false;
+			let isTransitioning = false;
+			let hasRenderedFirstSlide = false;
+			let totalRequests = 0;
+			let lastFetchAt = 0;
+			let errorBackoffMs = 3000;
+			let slideTimerId = null;
+			let refillTimerId = null;
+			let nextSlideDeadline = 0;
+
+			function setSlideDurationMs(ms) {
+				slideDurationMs = Math.max(MIN_SLIDE_DURATION_MS, Number(ms) || DEFAULT_SLIDE_DURATION_MS);
+				speedRange.value = String(slideDurationMs / 1000);
+				speedValue.textContent = `${(slideDurationMs / 1000).toFixed(1)}s`;
+
+				if (hasRenderedFirstSlide && !isPaused && !isTransitioning) {
+					const remaining = Math.max(0, nextSlideDeadline - Date.now());
+					if (remaining > slideDurationMs) {
+						scheduleNextSlide(slideDurationMs);
+					}
+				}
+			}
+
+			function getQueueLength() {
+				return preferredQueue.length + fallbackQueue.length;
+			}
+
+			function logStats() {
+				console.log(`Queued postcards: ${getQueueLength()} (preferred: ${preferredQueue.length}, fallback: ${fallbackQueue.length}) | API Requests: ${totalRequests}`);
+			}
+
+			function sleep(ms) {
+				return new Promise(resolve => setTimeout(resolve, ms));
+			}
+
+			function isNonPortraitThumbnail(thumbnail) {
+				const { width, height } = thumbnail || {};
+				if (!width || !height) return true;
+				return width / height >= MIN_LANDSCAPE_RATIO;
+			}
+
+			function scoreArticle(article) {
+				const thumb = article.thumbnail || {};
+				const ratio = thumb.width && thumb.height ? thumb.width / thumb.height : 1;
+				const captionText = article._caption?.text || '';
+				const fileName = article.pageimage || '';
+
+				let score = ratio;
+				if (article._isHuman) score -= 5;
+				if (PORTRAIT_HINT_RE.test(fileName) || PORTRAIT_HINT_RE.test(captionText)) {
+					score -= 1.5;
+				}
+				return score;
+			}
+
+			function enqueueArticle(article) {
+				const isPreferred = !article._isHuman && isNonPortraitThumbnail(article.thumbnail);
+				const target = isPreferred ? preferredQueue : fallbackQueue;
+				target.push(article);
+				target.sort((a, b) => scoreArticle(b) - scoreArticle(a));
+			}
+
+			function dequeueArticle() {
+				if (preferredQueue.length > 0) return preferredQueue.shift();
+				if (fallbackQueue.length > 0) return fallbackQueue.shift();
+				return null;
+			}
+
+			function peekNextArticle() {
+				return preferredQueue[0] || fallbackQueue[0] || null;
+			}
+
+			async function fetchHumanQids(qids) {
+				const missing = [...new Set(qids.filter(qid => qid && !humanCache.has(qid)))];
+				if (missing.length > 0) {
+					const url = new URL(WIKIDATA_API);
+					url.search = new URLSearchParams({
+						action: 'wbgetentities',
+						format: 'json',
+						origin: '*',
+						props: 'claims',
+						ids: missing.join('|')
+					}).toString();
+
+					try {
+						const res = await fetch(url);
+						totalRequests++;
+						if (res.ok) {
+							const data = await res.json();
+							for (const qid of missing) {
+								const entity = data.entities?.[qid];
+								const p31 = entity?.claims?.P31 || [];
+								const isHuman = p31.some(claim => claim.mainsnak?.datavalue?.value?.id === 'Q5');
+								humanCache.set(qid, isHuman);
+							}
+						}
+					} catch (_) {}
+				}
+
+				const humanSet = new Set();
+				for (const qid of qids) {
+					if (qid && humanCache.get(qid)) humanSet.add(qid);
+				}
+				return humanSet;
+			}
+
+			function normalizeFileStem(name) {
+				return decodeURIComponent(name || '')
+					.replace(/^File:/i, '')
+					.replace(/ /g, '_')
+					.toLowerCase();
+			}
+
+			function resolveWikiHref(rawHref) {
+				if (!rawHref) return '';
+				if (rawHref.startsWith('https://') || rawHref.startsWith('http://')) return rawHref;
+				if (rawHref.startsWith('//')) return `https:${rawHref}`;
+				if (rawHref.startsWith('/')) return `${WIKI_BASE}${rawHref}`;
+				return `${WIKI_BASE}/wiki/${rawHref.replace(/^\.\//, '')}`;
+			}
+
+			function sanitizeCaptionFragment(captionEl) {
+				const out = document.createDocumentFragment();
+
+				function walk(node, target) {
+					for (const child of node.childNodes) {
+						if (child.nodeType === Node.TEXT_NODE) {
+							target.appendChild(document.createTextNode(child.textContent));
+							continue;
+						}
+						if (child.nodeType !== Node.ELEMENT_NODE) continue;
+						const tag = child.tagName.toUpperCase();
+						if (tag === 'STYLE' || tag === 'SCRIPT') continue;
+
+						if (tag === 'A') {
+							const href = resolveWikiHref(child.getAttribute('href') || '');
+							if (href && /^https?:\/\//i.test(href)) {
+								const link = document.createElement('a');
+								link.href = href;
+								link.target = '_blank';
+								link.rel = 'noopener';
+								const title = child.getAttribute('title');
+								if (title) link.title = title;
+								walk(child, link);
+								target.appendChild(link);
+							} else {
+								walk(child, target);
+							}
+							continue;
+						}
+
+						if (ALLOWED_INLINE_TAGS.has(tag)) {
+							const el = document.createElement(tag.toLowerCase());
+							walk(child, el);
+							target.appendChild(el);
+						} else {
+							walk(child, target);
+						}
+					}
+				}
+
+				walk(captionEl, out);
+				const container = document.createElement('div');
+				container.appendChild(out);
+				const html = container.innerHTML.replace(/\s+/g, ' ').trim();
+				const text = (container.textContent || '').replace(/\s+/g, ' ').trim();
+				return { html, text };
+			}
+
+			function extractFigcaptionFromHtml(html, pageimage) {
+				if (!html) return null;
+				const doc = new DOMParser().parseFromString(html, 'text/html');
+				const targetStem = normalizeFileStem(pageimage);
+				const figures = [...doc.querySelectorAll('figure')];
+
+				for (const fig of figures) {
+					const captionEl = fig.querySelector('figcaption');
+					if (!captionEl) continue;
+					const cleaned = sanitizeCaptionFragment(captionEl);
+					if (!cleaned.text) continue;
+					if (!targetStem) return cleaned;
+
+					const figRefs = [...fig.querySelectorAll('a[href], img[src]')].map(el =>
+						normalizeFileStem(el.getAttribute('href') || el.getAttribute('src') || '')
+					);
+					if (figRefs.some(ref => ref.includes(targetStem))) {
+						return cleaned;
+					}
+				}
+
+				for (const fig of figures) {
+					const captionEl = fig.querySelector('figcaption');
+					if (!captionEl) continue;
+					const cleaned = sanitizeCaptionFragment(captionEl);
+					if (cleaned.text) return cleaned;
+				}
+				return null;
+			}
+
+			async function fetchArticleFigcaption(page) {
+				const encodedTitle = encodeURIComponent(page.title.replace(/ /g, '_'));
+				try {
+					const res = await fetch(`${REST_HTML_BASE}${encodedTitle}`, {
+						headers: { Accept: 'text/html' }
+					});
+					totalRequests++;
+					if (res.ok) {
+						const caption = extractFigcaptionFromHtml(await res.text(), page.pageimage);
+						if (caption) return caption;
+					}
+				} catch (_) {}
+
+				try {
+					const parseParams = new URLSearchParams({
+						action: 'parse',
+						format: 'json',
+						formatversion: '2',
+						origin: '*',
+						pageid: String(page.pageid),
+						prop: 'text'
+					});
+					const res = await fetch(`${API_ENDPOINT}?${parseParams.toString()}`);
+					totalRequests++;
+					if (res.ok) {
+						const data = await res.json();
+						return extractFigcaptionFromHtml(data.parse?.text || '', page.pageimage);
+					}
+				} catch (_) {}
+
+				return null;
+			}
+
+			async function runWithConcurrency(items, limit, delayMs, worker) {
+				let index = 0;
+				async function runner() {
+					while (index < items.length) {
+						if (document.hidden) {
+							await sleep(1000);
+							continue;
+						}
+						const item = items[index++];
+						await worker(item);
+						if (delayMs > 0) await sleep(delayMs);
+					}
+				}
+				const workers = Array.from({ length: Math.min(limit, items.length) }, runner);
+				await Promise.all(workers);
+			}
+
+			function scheduleNextSlide(delayMs = slideDurationMs) {
+				if (slideTimerId !== null) clearTimeout(slideTimerId);
+				if (isPaused || document.hidden) return;
+				const safeDelay = Math.max(MIN_SLIDE_DURATION_MS, delayMs);
+				nextSlideDeadline = Date.now() + safeDelay;
+				slideTimerId = setTimeout(showNextSlide, safeDelay);
+			}
+
+			function scheduleRefill(delayMs) {
+				if (refillTimerId !== null) clearTimeout(refillTimerId);
+				if (document.hidden) return;
+				refillTimerId = setTimeout(fetchBatchIfNeeded, delayMs);
+			}
+
+			function preloadUpcomingSlide() {
+				const upcoming = peekNextArticle();
+				if (!upcoming?.thumbnail?.source) return;
+				const preload = new Image();
+				preload.src = upcoming.thumbnail.source;
+			}
+
+			function applySlideContent(article) {
+				const articleUrl = `${ARTICLE_BASE}${article.pageid}`;
+				const fileUrl = article.pageimage
+					? `${FILE_BASE}${encodeURIComponent(article.pageimage.replace(/ /g, '_'))}`
+					: articleUrl;
+
+				slideImg.src = article.thumbnail.source;
+				slideImg.alt = article._caption.text;
+				slideImageLink.href = fileUrl;
+				slideMagnify.href = articleUrl;
+				slideCaption.innerHTML = article._caption.html;
+			}
+
+			async function renderImmediateFirstSlide(article) {
+				if (hasRenderedFirstSlide || isTransitioning) return;
+				hasRenderedFirstSlide = true;
+				if (slideTimerId !== null) clearTimeout(slideTimerId);
+				applySlideContent(article);
+				try {
+					if (slideImg.decode) await slideImg.decode();
+				} catch (_) {}
+				preloadUpcomingSlide();
+				requestAnimationFrame(() => {
+					slideEl.classList.add('visible');
+					scheduleNextSlide();
+				});
+			}
+
+			async function fetchBatchIfNeeded() {
+				if (document.hidden || isFetching || getQueueLength() >= TARGET_QUEUE_BUFFER) return;
+				const elapsed = Date.now() - lastFetchAt;
+				if (lastFetchAt > 0 && elapsed < MIN_REFILL_INTERVAL_MS) {
+					scheduleRefill(MIN_REFILL_INTERVAL_MS - elapsed);
+					return;
+				}
+
+				isFetching = true;
+				lastFetchAt = Date.now();
+				try {
+					const response = await fetch(`${API_ENDPOINT}?${params.toString()}`);
+					totalRequests++;
+					if (response.status === 429) {
+						const waitSec = parseInt(response.headers.get('Retry-After') || '15', 10);
+						isFetching = false;
+						scheduleRefill(Math.max(waitSec * 1000, MIN_REFILL_INTERVAL_MS));
+						return;
+					}
+					if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+					const data = await response.json();
+					const pages = data.query?.pages || [];
+					const candidates = pages
+						.filter(page => {
+							if (!page.pageid || seenPageIds.has(page.pageid)) return false;
+							seenPageIds.add(page.pageid);
+							const src = page.thumbnail?.source || '';
+							const hasValidImage = Boolean(src) && !src.toLowerCase().endsWith('.svg.png');
+							const hasInfobox = Array.isArray(page.templates) && page.templates.length > 0;
+							return hasValidImage && !hasInfobox;
+						})
+						.sort((a, b) => {
+							const ratioA = (a.thumbnail?.width || 1) / (a.thumbnail?.height || 1);
+							const ratioB = (b.thumbnail?.width || 1) / (b.thumbnail?.height || 1);
+							return ratioB - ratioA;
+						})
+						.slice(0, MAX_CAPTIONS_PER_BATCH);
+
+					const humanQids = await fetchHumanQids(
+						candidates.map(page => page.pageprops?.wikibase_item)
+					);
+
+					await runWithConcurrency(candidates, CAPTION_CONCURRENCY, CAPTION_DELAY_MS, async item => {
+						const caption = await fetchArticleFigcaption(item);
+						if (!caption?.text) return;
+						const qid = item.pageprops?.wikibase_item;
+						const enriched = {
+							...item,
+							_isHuman: Boolean(qid && humanQids.has(qid)),
+							_caption: caption
+						};
+						if (!hasRenderedFirstSlide && !enriched._isHuman && isNonPortraitThumbnail(item.thumbnail)) {
+							await renderImmediateFirstSlide(enriched);
+						} else {
+							enqueueArticle(enriched);
+							preloadUpcomingSlide();
+						}
+						logStats();
+					});
+
+					if (!hasRenderedFirstSlide && getQueueLength() > 0) {
+						await renderImmediateFirstSlide(dequeueArticle());
+					}
+
+					errorBackoffMs = 3000;
+					logStats();
+					isFetching = false;
+					if (getQueueLength() <= 2) {
+						scheduleRefill(MIN_REFILL_INTERVAL_MS);
+					}
+				} catch (_) {
+					isFetching = false;
+					errorBackoffMs = Math.min(errorBackoffMs * 2, 60000);
+					scheduleRefill(errorBackoffMs);
+				}
+			}
+
+			function showNextSlide() {
+				if (isPaused || document.hidden || isTransitioning) return;
+				if (getQueueLength() <= 2) {
+					fetchBatchIfNeeded();
+				}
+				if (getQueueLength() === 0) {
+					slideTimerId = setTimeout(showNextSlide, 1000);
+					return;
+				}
+				isTransitioning = true;
+				const article = dequeueArticle();
+				logStats();
+
+				slideEl.classList.remove('visible');
+				setTimeout(() => {
+					applySlideContent(article);
+					preloadUpcomingSlide();
+					slideEl.classList.add('visible');
+					isTransitioning = false;
+					scheduleNextSlide();
+				}, FADE_DURATION_MS);
+			}
+
+			speedRange.addEventListener('input', () => {
+				setSlideDurationMs(Number(speedRange.value) * 1000);
+			});
+
+			togglePauseBtn.addEventListener('click', () => {
+				isPaused = !isPaused;
+				togglePauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
+				if (isPaused) {
+					if (slideTimerId !== null) clearTimeout(slideTimerId);
+					if (refillTimerId !== null) clearTimeout(refillTimerId);
+				} else if (hasRenderedFirstSlide) {
+					scheduleNextSlide();
+					if (getQueueLength() <= 2) fetchBatchIfNeeded();
+				}
+			});
+
+			document.addEventListener('visibilitychange', () => {
+				if (document.hidden) {
+					if (slideTimerId !== null) clearTimeout(slideTimerId);
+					if (refillTimerId !== null) clearTimeout(refillTimerId);
+				} else if (!isPaused) {
+					if (!hasRenderedFirstSlide) {
+						fetchBatchIfNeeded();
+					} else {
+						scheduleNextSlide();
+						if (getQueueLength() <= 2) fetchBatchIfNeeded();
+					}
+				}
+			});
+
+			setSlideDurationMs(DEFAULT_SLIDE_DURATION_MS);
+			logStats();
+			fetchBatchIfNeeded();
+		</script>
+	</body>
+</html>
