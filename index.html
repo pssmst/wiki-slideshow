@@ -44,6 +44,7 @@
 			display: flex;
 			align-items: center;
 			flex-direction: column;
+			z-index: -9999;
 		}
 		h1 {
 			margin: 0;
@@ -122,12 +123,14 @@
 		.magnify::before {
 			right: 0;
 			top: 0;
-			background: #fff;
+			background: white;
+			transform: scale(1.2);
 		}
 		.magnify::after {
-			left: 0;
+			left: 1px;
 			bottom: 0;
-			background: var(--bg);
+			background: white;
+			transform: scale(.75);
 		}
 
 		#controls {
@@ -225,7 +228,7 @@
 
 		const FADE_MS = 400;
 		const MIN_REFILL_MS = 12000;
-		const TARGET_BUFFER = 6;
+		const TARGET_BUFFER = 4;
 		const ALLOWED_TAGS = new Set(['A', 'B', 'STRONG', 'I', 'EM', 'SPAN', 'SUB', 'SUP', 'CODE']);
 
 		const slide = document.getElementById('slide');
@@ -265,13 +268,13 @@
 			return thumb?.width && thumb?.height ? thumb.width / thumb.height : 1;
 		}
 
-		function matchesFilters(item, allowFallback = false) {
-			const src = (item.thumbnail?.source || '').toLowerCase();
-			if (!src) return false;
-			if (src.endsWith('.svg.png')) return false;
-			if (filters.noInfobox && item.templates?.length) return false;
-			if (allowFallback) return true;
+		const domParser = new DOMParser();
+		const preloadedUrls = new Set();
 
+		function matchesFilters(item) {
+			const src = (item.thumbnail?.source || '').toLowerCase();
+			if (!src || src.endsWith('.svg.png')) return false;
+			if (filters.noInfobox && item.templates?.length) return false;
 			if (filters.lessHumans && item._isHuman) return false;
 			return true;
 		}
@@ -282,10 +285,9 @@
 			return score;
 		}
 
-		function pickNext(strict = true) {
-			const idx = pool.findIndex(item => matchesFilters(item, !strict));
-			if (idx === -1) return null;
-			return pool.splice(idx, 1)[0];
+		function pickNext() {
+			const idx = pool.findIndex(item => matchesFilters(item));
+			return idx === -1 ? null : pool.splice(idx, 1)[0];
 		}
 
 		function resolveHref(raw) {
@@ -338,7 +340,7 @@
 
 		function extractCaption(html, pageimage) {
 			if (!html) return null;
-			const doc = new DOMParser().parseFromString(html, 'text/html');
+			const doc = domParser.parseFromString(html, 'text/html');
 			const target = stem(pageimage);
 			let firstNonEmpty = null;
 
@@ -409,8 +411,17 @@
 			slideMagnify.href = articleUrl;
 			slideCaption.innerHTML = item._caption.html;
 
-			const next = pool.find(c => matchesFilters(c, true));
-			if (next?.thumbnail?.source) new Image().src = next.thumbnail.source;
+			// Preload up to 2 valid queued images without duplicate requests
+			pool
+				.filter(c => matchesFilters(c))
+				.slice(0, 2)
+				.forEach(next => {
+					const url = next.thumbnail?.source;
+					if (url && !preloadedUrls.has(url)) {
+						preloadedUrls.add(url);
+						new Image().src = url;
+					}
+				});
 		}
 
 		function scheduleSlide(delay = durationMs) {
@@ -470,20 +481,21 @@
 				await fetchHumans(candidates.map(p => p.pageprops?.wikibase_item));
 
 				for (const item of candidates) {
+					if (pool.length >= TARGET_BUFFER) break;
 					if (document.hidden) await sleep(1000);
 					item._isHuman = Boolean(humanCache.get(item.pageprops?.wikibase_item));
-					if (!matchesFilters(item, false) && pool.length >= 2) continue;
+					if (!matchesFilters(item)) continue;
 
 					const caption = await fetchCaption(item);
 					if (!caption?.text) continue;
 					item._caption = caption;
 
 					pool.push(item);
-					pool.sort((a, b) => scoreItem(b) - scoreItem(a));
+					pool.sort((a, b) => ratioOf(b.thumbnail) - ratioOf(a.thumbnail));
 
-					if (!renderedFirst && matchesFilters(item, false)) {
+					if (!renderedFirst) {
 						renderedFirst = true;
-						applySlide(pickNext(true) || item);
+						applySlide(pickNext() || item);
 						await slideImg.decode?.().catch(() => {});
 						requestAnimationFrame(() => {
 							startText.classList.remove('visible');
@@ -517,22 +529,26 @@
 			}
 		}
 
-		function showNextSlide() {
+		async function showNextSlide() {
 			if (paused || document.hidden || transitioning) return;
 			if (pool.length <= 2) refill();
-			const next = pickNext(true) || pickNext(false);
+			const next = pickNext();
 			if (!next) {
 				slideTimer = setTimeout(showNextSlide, 1000);
 				return;
 			}
 			transitioning = true;
 			slide.classList.remove('visible');
-			setTimeout(() => {
-				applySlide(next);
+			await sleep(FADE_MS);
+
+			applySlide(next);
+			await slideImg.decode?.().catch(() => {});
+
+			requestAnimationFrame(() => {
 				slide.classList.add('visible');
 				transitioning = false;
 				scheduleSlide();
-			}, FADE_MS);
+			});
 		}
 
 		speedRange.addEventListener('input', () => {
@@ -555,7 +571,10 @@
 			const box = e.target.closest('input[data-filter]');
 			if (!box) return;
 			filters[box.dataset.filter] = box.checked;
-			pool.sort((a, b) => scoreItem(b) - scoreItem(a));
+			for (let i = pool.length - 1; i >= 0; i--) {
+				if (!matchesFilters(pool[i])) pool.splice(i, 1);
+			}
+			if (pool.length <= 2) refill();
 		});
 
 		document.addEventListener('visibilitychange', () => {
