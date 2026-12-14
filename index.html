@@ -210,341 +210,261 @@
 			<span id="speedValue">5.5s</span>
 		</label>
 		<div class="filters" id="filterBar">
-			<label><input type="checkbox" data-filter="lessHumans" checked> Less humans</label>
-			<label><input type="checkbox" data-filter="noInfobox" checked> No infoboxes</label>
+			<label><input type="checkbox" data-filter="noInfobox"> No infoboxes</label>
+			<label><input type="checkbox" data-filter="lessHumans"> Less humans</label>
+			<label><input type="checkbox" data-filter="lessMaps" checked> Less maps</label>
+			<label><input type="checkbox" data-filter="lessFlags" checked> Less flags</label>
 		</div>
 	</nav>
 
 	<script>
-		const API = 'https://en.wikipedia.org/w/api.php';
-		const WIKIDATA_API = 'https://www.wikidata.org/w/api.php';
-		const REST_HTML = 'https://en.wikipedia.org/api/rest_v1/page/html/';
-		const WIKI_BASE = 'https://en.wikipedia.org';
-		const EXCLUDED_TEMPLATES = [
-			'Module:Infobox', 'Template:Infobox', 'Template:Taxobox',
-			'Template:Automatic taxobox', 'Template:Speciesbox', 'Template:Subspeciesbox',
-			'Template:Infraspeciesbox', 'Template:Chembox', 'Template:Drugbox', 'Template:Mycomorphbox'
-		].join('|');
-
 		const FADE_MS = 400;
-		const MIN_REFILL_MS = 12000;
+		const REFILL_MS = 2000;
 		const TARGET_BUFFER = 4;
+		const WIKI = 'https://en.wikipedia.org';
+		const API = WIKI + '/w/api.php';
+		const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+		const MODEL = 'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
 		const ALLOWED_TAGS = new Set(['A', 'B', 'STRONG', 'I', 'EM', 'SPAN', 'SUB', 'SUP', 'CODE']);
+		// Icons, navigation and maintenance boxes: not article pictures
+		const CHROME = '.navbox,.ambox,.metadata,.mbox-image,.side-box,.sidebar,.sistersitebox,.portalbox,.portal-bar,.stub,.navbar,.noviewer';
 
-		const slide = document.getElementById('slide');
-		const slideImg = document.getElementById('slideImg');
-		const slideImageLink = document.getElementById('slideImageLink');
-		const slideCaption = document.getElementById('slideCaption');
-		const slideMagnify = document.getElementById('slideMagnify');
-		const togglePauseBtn = document.getElementById('togglePauseBtn');
-		const speedRange = document.getElementById('speedRange');
-		const speedValue = document.getElementById('speedValue');
-		const startText = document.getElementById('start-text');
-
-		const filters = {
-			lessHumans: true,
-			noInfobox: true
-		};
+		const $ = id => document.getElementById(id);
+		const slide = $('slide'), slideImg = $('slideImg'), slideImageLink = $('slideImageLink');
+		const slideCaption = $('slideCaption'), slideMagnify = $('slideMagnify');
+		const togglePauseBtn = $('togglePauseBtn'), speedRange = $('speedRange');
+		$('filterBar').insertAdjacentHTML('beforeend', '<label><input type="checkbox" data-filter="noSvg" checked> No SVGs</label>');
+		const boxes = [...document.querySelectorAll('#filterBar input[data-filter]')];
+		const filters = Object.fromEntries(boxes.map(el => [el.dataset.filter, el.checked]));
+		// "No infoboxes" now means: skip pictures that sit inside an infobox
+		boxes.find(b => b.dataset.filter === 'noInfobox').nextSibling.textContent = ' No infobox images';
 
 		const pool = [];
-		const seenIds = new Set();
-		const humanCache = new Map();
-
-		let durationMs = 5500;
-		let paused = false;
-		let fetching = false;
-		let transitioning = false;
-		let renderedFirst = false;
-		let lastFetch = 0;
-		let backoffMs = 3000;
-		let slideTimer = null;
-		let refillTimer = null;
-		let nextDeadline = 0;
-
+		let durationMs = 5500, paused = false, fetching = false, transitioning = false;
+		let renderedFirst = false, backoffMs = 3000, generation = 0;
+		let slideTimer, refillTimer, detectorPromise;
 		const sleep = ms => new Promise(r => setTimeout(r, ms));
-		const stem = s => decodeURIComponent(s || '').replace(/^File:/i, '').replace(/ /g, '_').toLowerCase();
 
-		function ratioOf(thumb) {
-			return thumb?.width && thumb?.height ? thumb.width / thumb.height : 1;
+		async function api(params) {
+			const res = await fetch(`${API}?${new URLSearchParams({ format: 'json', formatversion: '2', origin: '*', ...params })}`);
+			if (!res.ok) {
+				const err = new Error(res.status);
+				err.retryMs = Number(res.headers.get('Retry-After') || 0) * 1000;
+				throw err;
+			}
+			return res.json();
 		}
 
-		const domParser = new DOMParser();
-		const preloadedUrls = new Set();
+		/* Images and their own captions */
 
-		function matchesFilters(item) {
-			const src = (item.thumbnail?.source || '').toLowerCase();
-			if (!src || src.endsWith('.svg.png')) return false;
-			if (filters.noInfobox && item.templates?.length) return false;
-			if (filters.lessHumans && item._isHuman) return false;
-			return true;
-		}
-
-		function scoreItem(item) {
-			let score = ratioOf(item.thumbnail);
-			if (item._isHuman) score -= 5;
-			return score;
-		}
-
-		function pickNext() {
-			const idx = pool.findIndex(item => matchesFilters(item));
-			return idx === -1 ? null : pool.splice(idx, 1)[0];
+		// Only look inside the image's own container. Never borrow a neighbour's caption.
+		function captionFor(img) {
+			const multi = img.closest('.tsingle');
+			if (multi) return multi.querySelector('.thumbcaption') || multi.closest('.tmulti')?.querySelector('.trow > .thumbcaption');
+			const gallery = img.closest('li.gallerybox');
+			if (gallery) return gallery.querySelector('.gallerytext');
+			const figure = img.closest('figure');
+			if (figure) return figure.querySelector('figcaption');
+			const cell = img.closest('.infobox td, .infobox th');
+			if (cell) {
+				const own = img.closest('.infobox-image')?.querySelector('.infobox-caption') || cell.querySelector('.infobox-caption');
+				if (own) return own;
+				// Taxoboxes put the caption in the following row
+				const next = img.closest('.biota') && cell.closest('tr').nextElementSibling;
+				return next && next.children.length === 1 && next.firstElementChild.matches('td') && !next.querySelector('img') ? next.firstElementChild : null;
+			}
+			return img.closest('.thumbinner')?.querySelector('.thumbcaption');
 		}
 
 		function resolveHref(raw) {
-			if (!raw) return '';
-			if (/^https?:\/\//i.test(raw)) return raw;
-			if (raw.startsWith('//')) return `https:${raw}`;
-			return `${WIKI_BASE}${raw.startsWith('/') ? raw : `/wiki/${raw.replace(/^\.\//, '')}`}`;
+			if (!raw || raw.startsWith('#')) return '';
+			return new URL(raw.replace(/^\.\//, '/wiki/'), WIKI).href;
 		}
 
-		function sanitizeCaption(captionEl) {
-			const frag = document.createDocumentFragment();
+		function sanitizeCaption(source) {
 			const walk = (node, out) => {
 				for (const child of node.childNodes) {
-					if (child.nodeType === Node.TEXT_NODE) {
-						out.appendChild(document.createTextNode(child.textContent));
-					} else if (child.nodeType === Node.ELEMENT_NODE) {
-						const tag = child.tagName;
-						if (tag === 'STYLE' || tag === 'SCRIPT') continue;
-						if (tag === 'A') {
-							const href = resolveHref(child.getAttribute('href'));
-							if (/^https?:\/\//i.test(href)) {
-								const a = document.createElement('a');
-								a.href = href;
-								a.target = '_blank';
-								a.rel = 'noopener';
-								if (child.title) a.title = child.title;
-								walk(child, a);
-								out.appendChild(a);
-								continue;
-							}
-						}
-						if (ALLOWED_TAGS.has(tag)) {
-							const wrapper = document.createElement(tag.toLowerCase());
-							walk(child, wrapper);
-							out.appendChild(wrapper);
-						} else {
-							walk(child, out);
-						}
+					if (child.nodeType === Node.TEXT_NODE) out.append(child.textContent);
+					if (child.nodeType !== Node.ELEMENT_NODE || child.matches('style,script,.reference,.magnify,.language,[style*="display: none"],[style*="display:none"]')) continue;
+					const tag = child.tagName;
+					const href = tag === 'A' ? resolveHref(child.getAttribute('href')) : '';
+					if (/^https?:/i.test(href)) {
+						const a = Object.assign(document.createElement('a'), { href, target: '_blank', rel: 'noopener', title: child.title });
+						walk(child, a);
+						out.append(a);
+					} else if (tag !== 'A' && ALLOWED_TAGS.has(tag)) {
+						const el = document.createElement(tag);
+						walk(child, el);
+						out.append(el);
+					} else {
+						walk(child, out);
+						if (/^(BR|P|DIV|LI)$/.test(tag)) out.append(' ');
 					}
 				}
 			};
-			walk(captionEl, frag);
 			const box = document.createElement('div');
-			box.appendChild(frag);
-			return {
-				html: box.innerHTML.replace(/\s+/g, ' ').trim(),
-				text: (box.textContent || '').replace(/\s+/g, ' ').trim()
-			};
+			if (source) walk(source, box);
+			return { html: box.innerHTML.replace(/\s+/g, ' ').trim(), text: box.textContent.replace(/\s+/g, ' ').trim() };
 		}
 
-		function extractCaption(html, pageimage) {
-			if (!html) return null;
-			const doc = domParser.parseFromString(html, 'text/html');
-			const target = stem(pageimage);
-			let firstNonEmpty = null;
-
-			for (const fig of doc.querySelectorAll('figure')) {
-				const cap = fig.querySelector('figcaption');
-				if (!cap) continue;
-				const cleaned = sanitizeCaption(cap);
-				if (!cleaned.text) continue;
-				firstNonEmpty ||= cleaned;
-				if (!target) return cleaned;
-				const refs = [...fig.querySelectorAll('a[href], img[src]')].map(
-					n => stem(n.getAttribute('href') || n.getAttribute('src'))
-				);
-				if (refs.some(r => r.includes(target))) return cleaned;
-			}
-			return firstNonEmpty;
-		}
-
-		async function fetchCaption(page) {
-			const title = encodeURIComponent(page.title.replace(/ /g, '_'));
-			try {
-				const res = await fetch(`${REST_HTML}${title}`, { headers: { Accept: 'text/html' } });
-				if (res.ok) {
-					const cap = extractCaption(await res.text(), page.pageimage);
-					if (cap) return cap;
-				}
-			} catch {}
-
-			try {
-				const q = new URLSearchParams({
-					action: 'parse', format: 'json', formatversion: '2',
-					origin: '*', pageid: String(page.pageid), prop: 'text'
+		function collectImages(html) {
+			const doc = new DOMParser().parseFromString(html, 'text/html');
+			const found = new Map();
+			for (const img of doc.querySelectorAll('img.mw-file-element')) {
+				if (img.closest(CHROME)) continue;
+				if (Math.max(img.getAttribute('width') || 0, img.getAttribute('height') || 0) < 80) continue;
+				const href = img.closest('a')?.getAttribute('href') || '';
+				const match = (href.match(/File:([^?#]+)/) || img.getAttribute('src').match(/\/(?:thumb\/)?\w\/\w\w\/([^/?]+)/));
+				if (!match) continue;
+				const file = decodeURIComponent(match[1]);
+				if (found.has(file)) continue;
+				found.set(file, {
+					file,
+					caption: sanitizeCaption(captionFor(img)),
+					inInfobox: Boolean(img.closest('.infobox')),
+					isLocationMap: Boolean(img.closest('.locmap'))
 				});
-				const res = await fetch(`${API}?${q}`);
-				if (res.ok) {
-					const data = await res.json();
-					return extractCaption(data.parse?.text || '', page.pageimage);
+			}
+			return [...found.values()];
+		}
+
+		/* Filters */
+
+		function isMap(item, name, cats) {
+			return item.isLocationMap
+				|| /\bmaps?\d*\b|\blocator\b|\borthographic projection\b/i.test(name)
+				|| /^(an? )?(\w+ )?map (of|showing)\b/i.test(item.caption.text)
+				|| cats.some(c => /^([\w-]+ ){0,2}maps (of|showing)\b|\b(locator|location) maps?\b/i.test(c));
+		}
+
+		function isFlag(item, name, cats) {
+			return /\b(flag|ensign) of\b|\bcoats? of arms\b|^(great )?(seal|emblem) of\b/i.test(name)
+				|| (/\.svg$/i.test(item.file) && /\bflag\b/i.test(name))
+				|| cats.some(c => /^(svg )?((national|historical) )?(flags|coats of arms|seals|emblems) of\b/i.test(c));
+		}
+
+		// Checks that need no extra request (cats is filled in later)
+		function passes(item, cats = []) {
+			const name = item.file.replace(/\.\w+$/, '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+			return !(filters.noInfobox && item.inInfobox)
+				&& !(filters.noSvg && /\.svg$/i.test(item.file))
+				&& !(filters.lessMaps && isMap(item, name, cats))
+				&& !(filters.lessFlags && isFlag(item, name, cats));
+		}
+
+		function getDetector() {
+			return detectorPromise ||= import(`${MP}/vision_bundle.mjs`).then(async ({ FilesetResolver, ObjectDetector }) =>
+				ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(`${MP}/wasm`), {
+					baseOptions: { modelAssetPath: MODEL },
+					categoryAllowlist: ['person'],
+					scoreThreshold: 0.4
+				}));
+		}
+
+		// Looks at the actual pixels, so a biography's non-people pictures still show
+		async function hasPerson(url) {
+			const img = new Image();
+			img.crossOrigin = 'anonymous';
+			img.src = url;
+			await img.decode();
+			let detector;
+			try {
+				detector = await getDetector();
+			} catch {
+				boxes.find(b => b.dataset.filter === 'lessHumans').parentElement.title = 'Person detector could not load';
+				return false;
+			}
+			return detector.detect(img).detections.length > 0;
+		}
+
+		/* Random selection */
+
+		async function pickFromPage(page) {
+			const data = await api({ action: 'parse', pageid: page.id, prop: 'text' });
+			const images = collectImages(data.parse?.text || '').filter(i => passes(i));
+			// Uniform shuffle: the first one to pass is a fair random pick
+			for (let i = images.length - 1; i > 0; i--) {
+				const j = Math.floor(Math.random() * (i + 1));
+				[images[i], images[j]] = [images[j], images[i]];
+			}
+			for (const item of images) {
+				const res = await api({
+					action: 'query', titles: `File:${item.file}`, prop: 'imageinfo',
+					iiprop: 'url|extmetadata', iiurlwidth: '960', iiextmetadatafilter: 'Categories|ImageDescription', iiextmetadatalanguage: 'en'
+				});
+				const info = res.query?.pages?.[0]?.imageinfo?.[0];
+				if (!info?.thumburl || !passes(item, info.extmetadata?.Categories?.value.split('|') || [])) continue;
+				item.url = info.thumburl;
+				if (filters.lessHumans && await hasPerson(item.url).catch(() => true)) continue;
+				if (item.inInfobox) {
+					// Infobox pictures use the file's own "Description" field, not text from the page
+					const raw = info.extmetadata?.ImageDescription?.value || '';
+					item.caption = sanitizeCaption(new DOMParser().parseFromString(raw, 'text/html').body);
 				}
-			} catch {}
+				item.pageid = page.id;
+				if (!item.caption.text) {
+					const a = Object.assign(document.createElement('a'), { href: `${WIKI}/?curid=${page.id}`, target: '_blank', rel: 'noopener', textContent: page.title });
+					item.caption = { html: a.outerHTML, text: page.title };
+				}
+				return item;
+			}
 			return null;
 		}
 
-		async function fetchHumans(qids) {
-			const missing = [...new Set(qids.filter(id => id && !humanCache.has(id)))];
-			if (!missing.length) return;
-			try {
-				const q = new URLSearchParams({
-					action: 'wbgetentities', format: 'json', origin: '*',
-					props: 'claims', ids: missing.join('|')
-				});
-				const res = await fetch(`${WIKIDATA_API}?${q}`);
-				if (!res.ok) return;
-				const data = await res.json();
-				for (const id of missing) {
-					const p31 = data.entities?.[id]?.claims?.P31 || [];
-					humanCache.set(id, p31.some(c => c.mainsnak?.datavalue?.value?.id === 'Q5'));
-				}
-			} catch {}
-		}
-
-		function applySlide(item) {
-			const articleUrl = `${WIKI_BASE}/?curid=${item.pageid}`;
-			slideImg.src = item.thumbnail.source;
-			slideImg.alt = item._caption.text;
-			slideImageLink.href = item.pageimage
-				? `${WIKI_BASE}/wiki/File:${encodeURIComponent(item.pageimage.replace(/ /g, '_'))}`
-				: articleUrl;
-			slideMagnify.href = articleUrl;
-			slideCaption.innerHTML = item._caption.html;
-
-			// Preload up to 2 valid queued images without duplicate requests
-			pool
-				.filter(c => matchesFilters(c))
-				.slice(0, 2)
-				.forEach(next => {
-					const url = next.thumbnail?.source;
-					if (url && !preloadedUrls.has(url)) {
-						preloadedUrls.add(url);
-						new Image().src = url;
-					}
-				});
-		}
-
-		function scheduleSlide(delay = durationMs) {
-			clearTimeout(slideTimer);
-			if (paused || document.hidden) return;
-			const safe = Math.max(speedRange.min * 1000, delay);
-			nextDeadline = Date.now() + safe;
-			slideTimer = setTimeout(showNextSlide, safe);
-		}
-
-		function scheduleRefill(delay) {
-			clearTimeout(refillTimer);
-			if (!document.hidden) refillTimer = setTimeout(refill, delay);
-		}
-
-		function setDuration(ms) {
-			durationMs = Math.max(speedRange.min * 1000, Number(ms) || 5500);
-			speedRange.value = String(durationMs / 1000);
-			speedValue.textContent = `${(durationMs / 1000).toFixed(1)}s`;
-			if (renderedFirst && !paused && !transitioning && nextDeadline - Date.now() > durationMs) {
-				scheduleSlide(durationMs);
-			}
-		}
-
 		async function refill() {
-			if (document.hidden || fetching || pool.length >= TARGET_BUFFER) return;
-			const elapsed = Date.now() - lastFetch;
-			if (lastFetch && elapsed < MIN_REFILL_MS) {
-				scheduleRefill(MIN_REFILL_MS - elapsed);
-				return;
-			}
-
+			if (document.hidden || paused || fetching || pool.length >= TARGET_BUFFER) return;
 			fetching = true;
-			lastFetch = Date.now();
+			const gen = generation;
+			let delay = REFILL_MS;
 			try {
-				const q = new URLSearchParams({
-					action: 'query', format: 'json', formatversion: '2', origin: '*',
-					generator: 'random', grnnamespace: '0', grnlimit: '50',
-					prop: 'pageimages|templates|pageprops',
-					piprop: 'thumbnail|name', ppprop: 'wikibase_item',
-					pithumbsize: '600', tltemplates: EXCLUDED_TEMPLATES, tllimit: 'max'
-				});
-				const res = await fetch(`${API}?${q}`);
-				if (res.status === 429) {
-					const retry = parseInt(res.headers.get('Retry-After') || '15', 10);
-					scheduleRefill(Math.max(retry * 1000, MIN_REFILL_MS));
-					return;
-				}
-				if (!res.ok) throw new Error(res.status);
-
-				const pages = (await res.json()).query?.pages || [];
-				const candidates = pages
-					.filter(p => p.pageid && !seenIds.has(p.pageid) && seenIds.add(p.pageid) && matchesFilters(p, true))
-					.sort((a, b) => ratioOf(b.thumbnail) - ratioOf(a.thumbnail))
-					.slice(0, 8);
-
-				await fetchHumans(candidates.map(p => p.pageprops?.wikibase_item));
-
-				for (const item of candidates) {
-					if (pool.length >= TARGET_BUFFER) break;
-					if (document.hidden) await sleep(1000);
-					item._isHuman = Boolean(humanCache.get(item.pageprops?.wikibase_item));
-					if (!matchesFilters(item)) continue;
-
-					const caption = await fetchCaption(item);
-					if (!caption?.text) continue;
-					item._caption = caption;
-
-					pool.push(item);
-					pool.sort((a, b) => ratioOf(b.thumbnail) - ratioOf(a.thumbnail));
-
-					if (!renderedFirst) {
-						renderedFirst = true;
-						applySlide(pickNext() || item);
-						await slideImg.decode?.().catch(() => {});
-						requestAnimationFrame(() => {
-							startText.classList.remove('visible');
-							slide.classList.add('visible');
-							scheduleSlide();
-						});
+				const data = await api({ action: 'query', list: 'random', rnnamespace: '0', rnfilterredir: 'nonredirects', rnlimit: '10' });
+				for (const page of data.query.random) {
+					if (pool.length >= TARGET_BUFFER || gen !== generation || document.hidden) break;
+					const item = await pickFromPage(page);
+					if (item && gen === generation) {
+						pool.push(item);
+						new Image().src = item.url;
+						if (!renderedFirst) {
+							renderedFirst = true;
+							showNextSlide();
+						}
 					}
 					await sleep(250);
 				}
-
-				// Fallback block
-				if (!renderedFirst && pool.length) {
-					renderedFirst = true;
-					applySlide(pickNext(false));
-					await slideImg.decode?.().catch(() => {});
-					requestAnimationFrame(() => {
-						startText.classList.remove('visible');
-						slide.classList.add('visible');
-						scheduleSlide();
-					});
-				}
 				backoffMs = 3000;
-				if (pool.length <= 2) scheduleRefill(MIN_REFILL_MS);
-			}
-			catch {
+			} catch (err) {
 				backoffMs = Math.min(backoffMs * 2, 60000);
-				scheduleRefill(backoffMs);
-			}
-			finally {
+				delay = Math.max(backoffMs, err.retryMs || 0);
+			} finally {
 				fetching = false;
+				clearTimeout(refillTimer);
+				if (pool.length < TARGET_BUFFER && !paused) refillTimer = setTimeout(refill, delay);
 			}
+		}
+
+		/* Display and controls */
+
+		function scheduleSlide(delay = durationMs) {
+			clearTimeout(slideTimer);
+			if (!paused && !document.hidden) slideTimer = setTimeout(showNextSlide, delay);
 		}
 
 		async function showNextSlide() {
 			if (paused || document.hidden || transitioning) return;
-			if (pool.length <= 2) refill();
-			const next = pickNext();
-			if (!next) {
-				slideTimer = setTimeout(showNextSlide, 1000);
-				return;
-			}
+			const next = pool.shift();
+			refill();
+			if (!next) return scheduleSlide(1000);
 			transitioning = true;
 			slide.classList.remove('visible');
 			await sleep(FADE_MS);
-
-			applySlide(next);
-			await slideImg.decode?.().catch(() => {});
-
+			slideImg.src = next.url;
+			slideImg.alt = next.caption.text;
+			slideImageLink.href = `${WIKI}/wiki/File:${encodeURIComponent(next.file.replace(/ /g, '_'))}`;
+			slideMagnify.href = `${WIKI}/?curid=${next.pageid}`;
+			slideCaption.innerHTML = next.caption.html;
+			await slideImg.decode().catch(() => {});
 			requestAnimationFrame(() => {
+				$('start-text').classList.remove('visible');
 				slide.classList.add('visible');
 				transitioning = false;
 				scheduleSlide();
@@ -552,7 +472,9 @@
 		}
 
 		speedRange.addEventListener('input', () => {
-			setDuration(Number(speedRange.value) * 1000)
+			durationMs = speedRange.value * 1000;
+			$('speedValue').textContent = `${Number(speedRange.value).toFixed(1)}s`;
+			if (renderedFirst && !transitioning) scheduleSlide();
 		});
 
 		togglePauseBtn.addEventListener('click', () => {
@@ -561,20 +483,19 @@
 			if (paused) {
 				clearTimeout(slideTimer);
 				clearTimeout(refillTimer);
-			} else if (renderedFirst) {
-				scheduleSlide();
-				if (pool.length <= 2) refill();
+			} else {
+				if (renderedFirst) scheduleSlide();
+				refill();
 			}
 		});
 
-		document.getElementById('filterBar').addEventListener('change', e => {
+		$('filterBar').addEventListener('change', e => {
 			const box = e.target.closest('input[data-filter]');
 			if (!box) return;
 			filters[box.dataset.filter] = box.checked;
-			for (let i = pool.length - 1; i >= 0; i--) {
-				if (!matchesFilters(pool[i])) pool.splice(i, 1);
-			}
-			if (pool.length <= 2) refill();
+			generation++;      // discard picks made under the old filters
+			pool.length = 0;
+			refill();
 		});
 
 		document.addEventListener('visibilitychange', () => {
@@ -582,11 +503,11 @@
 				clearTimeout(slideTimer);
 				clearTimeout(refillTimer);
 			} else if (!paused) {
-				renderedFirst ? scheduleSlide() : refill();
+				if (renderedFirst) scheduleSlide();
+				refill();
 			}
 		});
 
-		setDuration(5500);
 		refill();
 	</script>
 </body>
